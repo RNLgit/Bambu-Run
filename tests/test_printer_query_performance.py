@@ -231,3 +231,64 @@ def test_dashboard_filament_timeline_aligns_with_timestamps(logged_in_client, pr
     assert payload["filament_timeline"]
     for series in payload["filament_timeline"].values():
         assert len(series["remain_data"]) == n
+
+
+# --- Root cause 3: snapshot ordering joined the whole metrics table ----------
+
+
+def _snapshot_queries(client, url, params=None):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    with CaptureQueriesContext(connection) as ctx:
+        resp = client.get(url, params or {})
+    assert resp.status_code == 200
+    return [
+        q["sql"] for q in ctx.captured_queries
+        if 'FROM "infrastructure_filament_snapshot"' in q["sql"]
+    ]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("url_name, needs_range", [
+    ("bambu_run:printer_dashboard", False),
+    ("bambu_run:printer_api", True),
+])
+def test_snapshot_queries_do_not_join_metrics_table(
+    logged_in_client, printer, url_name, needs_range
+):
+    """Snapshot lookups must stay on the snapshot table. Ordering by the FK name
+    pulls in PrinterMetrics' default ordering, so Postgres joins and seq-scans
+    the whole metrics history (~1 GB at 800k rows) on every page load."""
+    _make_metrics(printer, 5)
+    params = None
+    if needs_range:
+        today = timezone.localtime().date()
+        params = {
+            "start_date": str(today - timedelta(days=1)),
+            "end_date": str(today),
+            "start_time": "00:00",
+            "end_time": "23:59",
+        }
+
+    queries = _snapshot_queries(logged_in_client, reverse(url_name), params)
+
+    assert queries, "expected the view to load filament snapshots"
+    for sql in queries:
+        assert '"infrastructure_printer_metrics"' not in sql, sql
+
+
+@pytest.mark.django_db
+def test_snapshots_default_to_newest_reading_first(printer):
+    """Readings are inserted chronologically; the default order lists the
+    newest reading first, trays in AMS-unit/tray order within a reading."""
+    now = timezone.now()
+    older = PrinterMetrics.objects.create(device=printer, timestamp=now - timedelta(minutes=1))
+    newer = PrinterMetrics.objects.create(device=printer, timestamp=now)
+    for metric in (older, newer):
+        for tray in (1, 0):
+            FilamentSnapshot.objects.create(printer_metric=metric, tray_id=tray, ams_unit_id=0)
+
+    got = [(s.printer_metric_id, s.tray_id) for s in FilamentSnapshot.objects.all()]
+
+    assert got == [(newer.id, 0), (newer.id, 1), (older.id, 0), (older.id, 1)]

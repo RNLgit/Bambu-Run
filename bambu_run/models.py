@@ -597,7 +597,10 @@ class FilamentSnapshot(models.Model):
         db_table = "infrastructure_filament_snapshot"
         verbose_name = "Filament Snapshot"
         verbose_name_plural = "Filament Snapshots"
-        ordering = ['printer_metric', 'ams_unit_id', 'tray_id']
+        # The column, not the FK name: 'printer_metric' would pull in PrinterMetrics'
+        # '-timestamp' ordering and join (and seq-scan) the whole metrics table.
+        # Readings are inserted chronologically, so -id is still newest first.
+        ordering = ['-printer_metric_id', 'ams_unit_id', 'tray_id']
         indexes = [
             models.Index(fields=['printer_metric', 'tray_id']),
             models.Index(fields=['printer_metric', 'ams_unit_id', 'tray_id']),
